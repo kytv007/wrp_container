@@ -1,0 +1,135 @@
+services:
+  warp-host:
+    image: caomingjun/warp:latest
+    container_name: warp-host
+    restart: always
+
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv4.ip_forward=1
+
+    environment:
+      - WARP_SLEEP=2
+      - WARP_ENABLE_NAT=1
+      - GOST_ARGS=-L :1080
+      # Clients the watchdog will disconnect on WARP failure and reconnect on recovery
+      - WARP_CLIENTS=tg_manager_bot,tg_rescue_bot
+
+    volumes:
+      - warp-data:/var/lib/cloudflare-warp
+      # Docker socket — watchdog uses it to disconnect/reconnect client containers
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+    networks:
+      - warp-proxy
+
+    # Inline watchdog loop runs in background alongside WARP.
+    #
+    # Logic:
+    #   1. Every 15s check if host has internet (direct, no proxy)
+    #   2. If no internet → skip, not WARP's fault
+    #   3. If host has internet but WARP fails 3x in a row:
+    #      a. Force-disconnect all client containers from warp-proxy
+    #         (they fall back to direct via their own inline switcher)
+    #      b. Exit — restart policy brings WARP back and self-repairs
+    #   4. When WARP recovers → reconnect known clients back to warp-proxy
+    entrypoint:
+      - sh
+      - -c
+      - |
+        (
+          FAIL=0
+          MAX_FAILS=3
+          RECOVERED=1
+
+          while true; do
+            sleep 15
+
+            # Step 1: check raw host internet
+            if ! curl -sf --max-time 5 https://1.1.1.1/cdn-cgi/trace > /dev/null 2>&1; then
+              echo "[watchdog] No host internet — skipping"
+              FAIL=0
+              continue
+            fi
+
+            # Step 2: check WARP proxy
+            if curl -sf --max-time 10 --proxy socks5h://127.0.0.1:1080 \
+                https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
+              if [ "$RECOVERED" = "0" ]; then
+                echo "[watchdog] WARP recovered — reconnecting clients"
+                echo "${WARP_CLIENTS}" | tr ',' '\n' | while read -r c; do
+                  [ -n "$c" ] && docker network connect warp-proxy "$c" 2>/dev/null && \
+                    echo "[watchdog] Reconnected $c"
+                done
+                RECOVERED=1
+              fi
+              FAIL=0
+            else
+              FAIL=$((FAIL + 1))
+              echo "[watchdog] WARP check failed ($FAIL/$MAX_FAILS)"
+
+              if [ "$FAIL" -ge "$MAX_FAILS" ]; then
+                echo "[watchdog] WARP broken — disconnecting clients so they go direct"
+                docker network inspect warp-proxy \
+                  --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null \
+                | tr ' ' '\n' | grep -v '^$' | grep -v '^warp-host$' \
+                | while read -r c; do
+                  docker network disconnect -f warp-proxy "$c" 2>/dev/null && \
+                    echo "[watchdog] Disconnected $c"
+                done
+                RECOVERED=0
+                echo "[watchdog] Exiting to trigger container self-repair"
+                exit 1
+              fi
+            fi
+          done
+        ) &
+        exec /init
+
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
+        reservations:
+          memory: 64m
+          cpus: "0.1"
+      restart_policy:
+        condition: any
+        delay: 5s
+        max_attempts: 0
+        window: 30s
+
+    # Healthcheck — same smart logic as watchdog, used by Docker's own restart trigger
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "curl -sf --max-time 5 https://1.1.1.1/cdn-cgi/trace > /dev/null 2>&1 || exit 0 ; curl -sf --max-time 10 --proxy socks5h://127.0.0.1:1080 https://cloudflare.com/cdn-cgi/trace | grep -q 'warp=on'"
+      interval: 20s
+      timeout: 18s
+      retries: 5
+      start_period: 20s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  warp-proxy:
+    name: warp-proxy
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: warp-proxy
+
+volumes:
+  warp-data:
