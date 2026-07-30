@@ -7,10 +7,6 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
 
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
@@ -20,8 +16,10 @@ services:
       - WARP_SLEEP=2
       - WARP_ENABLE_NAT=1
       - GOST_ARGS=-L :1080
-      # Clients the watchdog will disconnect on WARP failure and reconnect on recovery
-      - WARP_CLIENTS=tg_manager_bot,tg_rescue_bot
+      # Comma-separated list of client container names.
+      # Watchdog disconnects these on WARP failure and reconnects after recovery.
+      # Update this list whenever you add or remove client containers.
+      - WARP_CLIENTS=container-a,container-b
 
     volumes:
       - warp-data:/var/lib/cloudflare-warp
@@ -45,54 +43,72 @@ services:
       - sh
       - -c
       - |
-        (
-          FAIL=0
-          MAX_FAILS=3
-          RECOVERED=1
-
-          while true; do
-            sleep 15
-
-            # Step 1: check raw host internet
-            if ! curl -sf --max-time 5 https://1.1.1.1/cdn-cgi/trace > /dev/null 2>&1; then
-              echo "[watchdog] No host internet — skipping"
-              FAIL=0
-              continue
+        cat > /tmp/watchdog.sh << 'WATCHDOG'
+        #!/bin/sh
+        FAIL=0
+        MAX_FAILS=3
+        RECOVERED=1
+        while true; do
+          sleep 15
+          if ! curl -sf --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1; then
+            echo "[watchdog] No host internet — skipping"; FAIL=0; continue
+          fi
+          if curl -sf --max-time 10 --proxy socks5h://127.0.0.1:1080 \
+              https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
+            if [ "$RECOVERED" = "0" ]; then
+              echo "[watchdog] WARP recovered — reconnecting clients"
+              for c in $(echo "$WARP_CLIENTS" | tr ',' ' '); do
+                docker network connect warp-proxy "$c" 2>/dev/null
+                echo "[watchdog] Reconnected $c"
+              done
+              RECOVERED=1
             fi
-
-            # Step 2: check WARP proxy
-            if curl -sf --max-time 10 --proxy socks5h://127.0.0.1:1080 \
-                https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
-              if [ "$RECOVERED" = "0" ]; then
-                echo "[watchdog] WARP recovered — reconnecting clients"
-                echo "${WARP_CLIENTS}" | tr ',' '\n' | while read -r c; do
-                  [ -n "$c" ] && docker network connect warp-proxy "$c" 2>/dev/null && \
-                    echo "[watchdog] Reconnected $c"
-                done
-                RECOVERED=1
-              fi
-              FAIL=0
-            else
-              FAIL=$((FAIL + 1))
-              echo "[watchdog] WARP check failed ($FAIL/$MAX_FAILS)"
-
-              if [ "$FAIL" -ge "$MAX_FAILS" ]; then
-                echo "[watchdog] WARP broken — disconnecting clients so they go direct"
-                docker network inspect warp-proxy \
-                  --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null \
-                | tr ' ' '\n' | grep -v '^$' | grep -v '^warp-host$' \
-                | while read -r c; do
+            FAIL=0
+          else
+            FAIL=$(expr $FAIL + 1)
+            echo "[watchdog] WARP check failed ($FAIL/$MAX_FAILS)"
+            if [ "$FAIL" -ge "$MAX_FAILS" ]; then
+              echo "[watchdog] WARP broken — disconnecting clients"
+              for c in $(docker network inspect warp-proxy \
+                  --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null); do
+                [ "$c" != "warp-host" ] && \
                   docker network disconnect -f warp-proxy "$c" 2>/dev/null && \
-                    echo "[watchdog] Disconnected $c"
-                done
-                RECOVERED=0
-                echo "[watchdog] Exiting to trigger container self-repair"
-                exit 1
-              fi
+                  echo "[watchdog] Disconnected $c"
+              done
+              RECOVERED=0
+              echo "[watchdog] Exiting for self-repair"
+              exit 1
             fi
-          done
-        ) &
-        exec /init
+          fi
+        done
+        WATCHDOG
+        chmod +x /tmp/watchdog.sh
+
+        # Route fixer — waits for CloudflareWARP interface to come up,
+        # then adds a route so traffic from client containers on warp-proxy
+        # (172.24.0.0/16) is forwarded through the WARP tunnel instead of eth0.
+        cat > /tmp/routefix.sh << 'ROUTEFIX'
+        #!/bin/sh
+        echo "[routefix] Waiting for CloudflareWARP interface..."
+        for i in $(seq 1 30); do
+          if ip link show CloudflareWARP >/dev/null 2>&1; then
+            echo "[routefix] CloudflareWARP is up — adding default route through WARP"
+            # Replace default route to go through CloudflareWARP
+            ip route del default 2>/dev/null || true
+            ip route add default dev CloudflareWARP 2>/dev/null && \
+              echo "[routefix] Default route set to CloudflareWARP" || \
+              echo "[routefix] Route already set"
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "[routefix] Timed out waiting for CloudflareWARP"
+        ROUTEFIX
+        chmod +x /tmp/routefix.sh
+
+        /tmp/watchdog.sh &
+        /tmp/routefix.sh &
+        exec /entrypoint.sh
 
     deploy:
       resources:
